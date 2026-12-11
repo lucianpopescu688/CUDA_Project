@@ -1,0 +1,25 @@
+# Compiled binaries & build artifacts
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+build/
+cmake-build-*/
+
+# Generated input & output matrices (recreated deterministically via generateMatrices.ps1)
+MatrixF.txt
+ConvolutionM.txt
+date.txt
+output.txt
+output_seq.txt
+output_global.txt
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

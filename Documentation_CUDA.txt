@@ -1,0 +1,209 @@
+================================================================================
+PARALLEL AND DISTRIBUTED PROGRAMMING (DPP) - CUDA PROJECT DOCUMENTATION
+Topic: Laboratory 2 - In-Place 2D Matrix Convolution in CUDA (Max Grade = 10)
+================================================================================
+
+1. REQUIREMENTS ANALYSIS
+--------------------------------------------------------------------------------
+Given an input matrix F(N x M) loaded from "MatrixF.txt" and an odd convolution
+kernel C(k x k) loaded from "ConvolutionM.txt" (radius r = floor(k / 2)), compute
+the 2D spatial convolution directly IN-PLACE inside F's memory:
+
+  F'[i, j] = Sum_{a=-r}^{r} Sum_{b=-r}^{r} F_clamped(i + a, j + b) * C[a + r, b + r]
+
+where F_clamped(r', c') = F[clamp(r', 0, N - 1), clamp(c', 0, M - 1)] implements
+clamped virtual borders (replicated edge elements).
+
+Constraints & Compliance:
+- Strict In-Place Memory Constraint (Lab 2): NO second full O(N x M) matrix is
+  allocated on host or device. Only compact auxiliary buffers are allowed.
+- CUDA Programming Style: Fine-grained 2D grid launching up to N x M threads
+  (1 thread per output pixel, up to 100,000,000 threads on 10000 x 10000).
+- Sequential Baseline: CPU in-place baseline using O(k x M) auxiliary RAM.
+- Performance Testing: Arithmetic mean of 10 EXTERNAL program executions per
+  configuration (file I/O excluded). Reports BOTH Kernel-Only time (cudaEvent)
+  and Total GPU time (H2D + Kernels + D2H).
+- Correctness Verification: Every single one of the 10 external runs compares
+  output.txt against output_seq.txt byte-for-byte.
+- Multi-GPU Portability: Single main.cu compiled as a fatbinary targeting both
+  GTX 1650 (sm_75) and RTX 4060 (sm_89) plus forward-compatible PTX.
+
+
+2. ARCHITECTURE & IN-PLACE DESIGN
+--------------------------------------------------------------------------------
+A. CPU Sequential In-Place Baseline (O(k x M) Auxiliary Space):
+   Uses a rolling ring buffer of (r + 1) original input rows plus 1 output row
+   (out_row). Before processing row i, original F[i] is copied into
+   ring[i % (r + 1)]. Original rows <= i are read from ring; rows > i are read
+   directly from untouched F. After computing row i, out_row is committed to F[i].
+   On 10000 x 10000 (381.47 MB), auxiliary RAM is only 114 KB (k=3) / 153 KB (k=5).
+
+B. CUDA 2D-Tiled Delayed-Border In-Place Architecture:
+   Overwriting d_F in-place across CUDA blocks creates two Write-After-Read (WAR)
+   hazards: intra-block across asynchronous warps, and inter-block across blocks.
+   We eliminate both with zero race conditions using a 2-Phase kernel strategy:
+
+   Phase 1 (Compute + Direct Interior Write + Seam Buffering):
+     - Launch 2D grid: gridDim = (ceil(M/B), ceil(N/B)), blockDim = (B, B), B >= 2r.
+     - Variant 1 ("global"): Reads k x k neighborhood from global d_F and d_C,
+       then executes __syncthreads() to guarantee all warps in the block finish
+       reading before any thread writes to d_F.
+     - Variant 2 ("shared"): Stores C in __constant__ memory (d_C_const) and
+       cooperatively loads the (B + 2r) x (B + 2r) tile (with virtual clamping)
+       into __shared__ memory before __syncthreads(), eliminating redundant
+       global reads and branches inside the convolution loop.
+     - Disjoint Write Partition (store_delayed_border):
+         1) Horizontal inter-block seams (within r rows of a block boundary)
+            -> buffered in d_hBuf (size: (gridY - 1) * 2r * M).
+         2) Vertical inter-block seams (within r cols of a block boundary,
+            strictly excluding H-seam rows) -> buffered in row-compacted d_vBuf
+            (zero wasted corner memory!).
+         3) Strictly interior tile pixels (and outer matrix edges)
+            -> written DIRECTLY IN-PLACE to d_F!
+
+   Implicit Grid-Wide Barrier:
+     - Phase 1 kernel completion guarantees every thread block has finished
+       reading all original boundary pixels from d_F.
+
+   Phase 2 (Seam Commit):
+     - commit_h_seams writes d_hBuf into d_F; commit_v_seams writes compacted
+       d_vBuf into disjoint non-H-seam coordinates of d_F.
+     - Auxiliary VRAM fraction: ~ (4r/B) - (4r^2/B^2).
+       At B = 32: only 12.1% (46.1 MB) for k=3 (8.27x reduction vs out-of-place)
+       and 23.4% (89.3 MB) for k=5 (4.27x reduction vs out-of-place).
+
+
+3. TEST ENVIRONMENT & WORKLOADS
+--------------------------------------------------------------------------------
+- Host CPU:      AMD Ryzen 7 3750H (4 Cores / 8 Threads, 2.3 - 4.0 GHz), 32 GB RAM
+- GPU 1 (Tested): NVIDIA GeForce GTX 1650 (Turing, CC 7.5, 16 SMs, 4095 MB VRAM)
+- GPU 2 (Slot):   NVIDIA GeForce RTX 4060 (Ada Lovelace, CC 8.9, 24 SMs, 8192 MB)
+- Toolchain:      CUDA Toolkit 13.5 (nvcc V13.5.79) + VS 2022 MSVC 14.44 (/O2)
+- Build Flags:    -O3 -std=c++17 -Xcompiler "/O2 /EHsc /W3"
+                  -gencode arch=compute_75,code=sm_75
+                  -gencode arch=compute_89,code=sm_89
+                  -gencode arch=compute_89,code=compute_89
+- Test Cases (10 external runs each, block sizes 8x8, 16x16, 32x32):
+    TC1:    10 x 10,    k=3  (100 elements,      0.0004 MB)
+    TC2:  1000 x 1000,  k=3  (1M elements,       3.8147 MB)
+    TC3: 10000 x 10000, k=3  (100M elements,   381.4697 MB)
+    TC4:    10 x 10000, k=5  (100K elements,     0.3815 MB)
+    TC5: 10000 x 10,    k=5  (100K elements,     0.3815 MB)
+    TC6: 10000 x 10000, k=5  (100M elements,   381.4697 MB)
+
+
+4. PERFORMANCE BENCHMARKS - NVIDIA GeForce GTX 1650 (Mean of 10 External Runs)
+--------------------------------------------------------------------------------
+All 420 external runs verified 100% PASS against output_seq.txt.
+Raw per-run data: results_runs_NVIDIA_GeForce_GTX_1650.csv
+Summary CSV:      results_summary_NVIDIA_GeForce_GTX_1650.csv
+
+================================================================================
+TC1: 10 x 10, Kernel 3 x 3 (Micro Workload)
+================================================================================
+Variant           | Block | Kernel (ms) | K-Spd  | Total (ms) | T-Spd  | Aux VRAM
+------------------+-------+-------------+--------+------------+--------+-------------
+CPU Sequential    |  1x1  |     0.0284* |  1.00x |    0.0284* |  1.00x | 0.12 KB
+CUDA Global       |  8x8  |     2.8524  |  0.01x |    3.2958  |  0.01x | 0.18 KB (45%)
+CUDA Global       | 16x16 |     2.5595  |  0.01x |    3.1089  |  0.01x | 0.04 KB ( 9%)
+CUDA Global       | 32x32 |     2.1956  |  0.01x |    2.5492  |  0.01x | 0.04 KB ( 9%)
+CUDA Shared+Const |  8x8  |     0.9177  |  0.03x |    3.0342  |  0.01x | 0.18 KB (45%)
+CUDA Shared+Const | 16x16 |     0.5322  |  0.05x |    2.7047  |  0.01x | 0.04 KB ( 9%)
+CUDA Shared+Const | 32x32 |     0.4975  |  0.06x |    2.6493  |  0.01x | 0.04 KB ( 9%)
+> Best: CPU Sequential (0.0284 ms) — GPU launch & PCIe overhead dominate 100 cells.
+
+================================================================================
+TC2: 1000 x 1000, Kernel 3 x 3 (1M Elements, 3.81 MB)
+================================================================================
+Variant           | Block | Kernel (ms) | K-Spd  | Total (ms) | T-Spd  | Aux VRAM
+------------------+-------+-------------+--------+------------+--------+-------------
+CPU Sequential    |  1x1  |    22.7227  |  1.00x |   22.7227  |  1.00x | 0.011 MB
+CUDA Global       |  8x8  |     2.9424  |  7.72x |    5.4650  |  4.16x | 1.658 MB (43.5%)
+CUDA Global       | 16x16 |     2.8747  |  7.90x |    5.2653  |  4.32x | 0.887 MB (23.3%)
+CUDA Global       | 32x32 |     2.6606  |  8.54x |    4.8645* |  4.67x | 0.458 MB (12.0%)
+CUDA Shared+Const |  8x8  |     1.0337* | 21.98x |    4.9269  |  4.61x | 1.658 MB (43.5%)
+CUDA Shared+Const | 16x16 |     1.3219  | 17.19x |    5.3350  |  4.26x | 0.887 MB (23.3%)
+CUDA Shared+Const | 32x32 |     1.1219  | 20.25x |    5.1237  |  4.43x | 0.458 MB (12.0%)
+> Best Kernel: CUDA Shared+Const 8x8 (1.03 ms, 21.98x); Best Memory: 32x32 (12.0%).
+
+================================================================================
+TC3: 10000 x 10000, Kernel 3 x 3 (100M Elements, 381.47 MB)
+================================================================================
+Variant           | Block | Kernel (ms) | K-Spd  | Total (ms) | T-Spd  | Aux VRAM
+------------------+-------+-------------+--------+------------+--------+-------------
+CPU Sequential    |  1x1  |  2198.1108  |  1.00x | 2198.1108  |  1.00x |  0.114 MB (0.03%)
+CUDA Global       |  8x8  |    25.0837  | 87.63x |  196.7112  | 11.17x | 166.78 MB (43.7%)
+CUDA Global       | 16x16 |    22.9515  | 95.77x |  194.1610  | 11.32x |  89.27 MB (23.4%)
+CUDA Global       | 32x32 |    23.6111  | 93.10x |  195.5505  | 11.24x |  46.12 MB (12.1%)
+CUDA Shared+Const |  8x8  |    23.8983  | 91.98x |  193.6094  | 11.35x | 166.78 MB (43.7%)
+CUDA Shared+Const | 16x16 |    22.6726* | 96.95x |  187.8706* | 11.70x |  89.27 MB (23.4%)
+CUDA Shared+Const | 32x32 |    23.8353  | 92.22x |  196.3392  | 11.20x |  46.12 MB (12.1%)
+> Best: CUDA Shared+Const 16x16 (22.67 ms / 96.95x kernel, 187.87 ms / 11.70x total).
+
+================================================================================
+TC4: 10 x 10000, Kernel 5 x 5 (Wide Rectangular, 0.38 MB)
+================================================================================
+Variant           | Block | Kernel (ms) | K-Spd  | Total (ms) | T-Spd  | Aux VRAM
+------------------+-------+-------------+--------+------------+--------+-------------
+CPU Sequential    |  1x1  |     4.5838  |  1.00x |    4.5838  |  1.00x | 0.153 MB (40.0%)
+CUDA Global       |  8x8  |     2.7428  |  1.67x |    3.3725  |  1.36x | 0.267 MB (70.0%)
+CUDA Global       | 16x16 |     2.4854  |  1.84x |    3.0927* |  1.48x | 0.095 MB (25.0%)
+CUDA Global       | 32x32 |     2.6218  |  1.75x |    3.3206  |  1.38x | 0.048 MB (12.5%)
+CUDA Shared+Const |  8x8  |     1.1323  |  4.05x |    3.4731  |  1.32x | 0.267 MB (70.0%)
+CUDA Shared+Const | 16x16 |     0.7787* |  5.89x |    3.1269  |  1.47x | 0.095 MB (25.0%)
+CUDA Shared+Const | 32x32 |     0.9651  |  4.75x |    3.5572  |  1.29x | 0.048 MB (12.5%)
+> Best Kernel: CUDA Shared+Const 16x16 (0.78 ms, 5.89x — 3.19x faster than Global).
+
+================================================================================
+TC5: 10000 x 10, Kernel 5 x 5 (Tall Rectangular, 0.38 MB)
+================================================================================
+Variant           | Block | Kernel (ms) | K-Spd  | Total (ms) | T-Spd  | Aux VRAM
+------------------+-------+-------------+--------+------------+--------+-------------
+CPU Sequential    |  1x1  |     6.7315  |  1.00x |    6.7315  |  1.00x | 0.0002 MB (0.04%)
+CUDA Global       |  8x8  |     2.6484  |  2.54x |    3.2230* |  2.09x | 0.267 MB (70.0%)
+CUDA Global       | 16x16 |     3.0849  |  2.18x |    3.8779  |  1.74x | 0.095 MB (25.0%)
+CUDA Global       | 32x32 |     2.9508  |  2.28x |    3.6872  |  1.83x | 0.048 MB (12.5%)
+CUDA Shared+Const |  8x8  |     1.0198  |  6.60x |    3.3909  |  1.99x | 0.267 MB (70.0%)
+CUDA Shared+Const | 16x16 |     0.8713* |  7.73x |    3.2603  |  2.06x | 0.095 MB (25.0%)
+CUDA Shared+Const | 32x32 |     1.0874  |  6.19x |    3.5295  |  1.91x | 0.048 MB (12.5%)
+> Best Kernel: CUDA Shared+Const 16x16 (0.87 ms, 7.73x — 3.54x faster than Global).
+
+================================================================================
+TC6: 10000 x 10000, Kernel 5 x 5 (100M Elements, 381.47 MB)
+================================================================================
+Variant           | Block | Kernel (ms) | K-Spd   | Total (ms) | T-Spd  | Aux VRAM
+------------------+-------+-------------+---------+------------+--------+-------------
+CPU Sequential    |  1x1  |  4274.9922  |   1.00x | 4274.9922  |  1.00x |  0.153 MB (0.04%)
+CUDA Global       |  8x8  |    48.2208  |  88.65x |  213.0062  | 20.07x | 285.95 MB (75.0%)
+CUDA Global       | 16x16 |    40.7370  | 104.94x |  203.5542  | 21.00x | 166.66 MB (43.7%)
+CUDA Global       | 32x32 |    41.6349  | 102.68x |  207.5661  | 20.60x |  89.27 MB (23.4%)
+CUDA Shared+Const |  8x8  |    29.7003  | 143.94x |  192.7809* | 22.18x | 285.95 MB (75.0%)
+CUDA Shared+Const | 16x16 |    27.7731* | 153.93x |  194.6533  | 21.96x | 166.66 MB (43.7%)
+CUDA Shared+Const | 32x32 |    29.1317  | 146.75x |  195.3643  | 21.88x |  89.27 MB (23.4%)
+> Best Kernel: CUDA Shared+Const 16x16 (27.77 ms, 153.93x speedup vs CPU Sequential!).
+
+
+5. COMPARATIVE ANALYSIS & CONCLUSIONS
+--------------------------------------------------------------------------------
+1. Shared + Constant Memory vs. Global Memory:
+   - On k=5 workloads (25 MACs/pixel), Shared+Constant beats Global Memory by
+     1.47x on 10000x10000 (27.77 ms vs 40.74 ms) and 3.2x-3.5x on TC4/TC5.
+   - Moving from k=3 to k=5 doubles CPU Sequential time (+94.5%), whereas CUDA
+     Shared+Constant kernel time rises by only +22.5% (22.67 ms -> 27.77 ms)
+     because tile loads are amortized in on-chip SRAM.
+2. PCIe Offload Overhead vs. Pure GPU Throughput:
+   - Round-trip H2D + D2H copy of 381.47 MB (763 MB total) takes ~165 ms over
+     PCIe 3.0. Even with transfers included, CUDA achieves 11.7x (k=3) and 22.0x
+     (k=5) end-to-end speedup over CPU sequential.
+3. Block Size Selection:
+   - 16x16 gives peak kernel speed across TC3-TC6 (optimal warp occupancy).
+   - 32x32 delivers nearly identical speed (~5% diff) while cutting auxiliary
+     VRAM in half (12.1% for k=3, 23.4% for k=5 — up to 8.27x memory savings).
+4. Comparison vs. Laboratory 1 & 2 CPU Multithreading (Same Hardware):
+   - On 10000x10000 k=5: Best Lab 1 C++ CPU Parallel (Static Block, p=8) took
+     1175.98 ms (Java: 3073.55 ms). CUDA Shared+Const finishes in 194.65 ms
+     end-to-end (6.0x faster) and 27.77 ms kernel-only (42.3x faster).
+5. Correctness:
+   - 420 / 420 benchmark runs + 54 edge-case tests + independent Python brute-
+     force check all verified 100% identical to sequential output.
+================================================================================
